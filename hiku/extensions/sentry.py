@@ -1,16 +1,23 @@
 import hashlib
-from typing import Iterator
+from typing import Any, ContextManager, Iterator
 
-from sentry_sdk import configure_scope, start_span
+import sentry_sdk
 
 from hiku.context import ExecutionContext
 from hiku.extensions.base_extension import Extension
 
+_SENTRY_3 = int(sentry_sdk.VERSION.split(".")[0]) >= 3
+
+
+def _start_span(op: str, name: str) -> ContextManager[Any]:
+    start_span: Any = sentry_sdk.start_span
+    if _SENTRY_3:
+        return start_span(name=name, attributes={"sentry.op": op})
+    return start_span(op=op, name=name)
+
 
 class SentryTracing(Extension):
     def get_resource_name(self, execution_context: ExecutionContext) -> str:
-        assert execution_context.query
-
         query_hash = self._hash_query(execution_context.query_src)
 
         if execution_context.operation_name:
@@ -27,42 +34,30 @@ class SentryTracing(Extension):
         self._operation_name = execution_context.operation_name
         name = self._operation_name or "Anonymous Query"
 
-        with configure_scope() as scope:
-            if scope.span:
-                self.gql_span = scope.span.start_child(  # type: ignore
-                    op="gql", description=name
+        with _start_span("gql", name) as span:
+            set_tag = span.set_attribute if _SENTRY_3 else span.set_tag
+            set_data = span.set_attribute if _SENTRY_3 else span.set_data
+
+            try:
+                yield
+            finally:
+                # the operation is only known once the query has been parsed
+                set_tag(
+                    "graphql.operation_type",
+                    execution_context.operation_type_name,
                 )
-            else:
-                self.gql_span = start_span(op="gql")
-
-        operation_type = execution_context.operation_type_name
-
-        self.gql_span.set_tag("graphql.operation_type", operation_type)
-        self.gql_span.set_tag(
-            "graphql.resource_name", self.get_resource_name(execution_context)
-        )
-        self.gql_span.set_data("graphql.query", execution_context.query_src)
-
-        yield
-
-        self.gql_span.finish()
+                set_tag(
+                    "graphql.resource_name",
+                    self.get_resource_name(execution_context),
+                )
+                set_data("graphql.query", execution_context.query_src)
 
     def on_validate(
         self, execution_context: ExecutionContext
     ) -> Iterator[None]:
-        self.validation_span = self.gql_span.start_child(
-            op="validation", description="Validation"
-        )
-
-        yield
-
-        self.validation_span.finish()
+        with _start_span("validation", "Validation"):
+            yield
 
     def on_parse(self, execution_context: ExecutionContext) -> Iterator[None]:
-        self.parsing_span = self.gql_span.start_child(
-            op="parsing", description="Parsing"
-        )
-
-        yield
-
-        self.parsing_span.finish()
+        with _start_span("parsing", "Parsing"):
+            yield
